@@ -271,7 +271,8 @@ class RmRecipeDetail extends LitElement {
     if (changedProps.has('recipe') && !this.recipe) {
       this._releaseWakeLock();
     }
-    if (changedProps.has('shoppingLists') && this.shoppingLists.length && !this._selectedListId) {
+    if (changedProps.has('shoppingLists') && this.shoppingLists.length
+        && !this.shoppingLists.some(l => l.id === this._selectedListId)) {
       this._selectedListId = this.shoppingLists[0]?.id ?? '';
     }
   }
@@ -649,8 +650,9 @@ class RmRecipeDetail extends LitElement {
       .filter((_, i) => checked.has(i) && !this.recipe.ingredients[i]?.is_heading && !this.recipe.ingredients[i]?.name?.startsWith('#'))
       .map(ing => ({ ...ing, amount: this._scaleAmount(ing.amount) }));
 
-    // No SLM or no list selected → dispatch directly (no product matching)
-    if (!this.slmAvailable || !this._selectedListId) {
+    // No SLM, no list selected, or a Home Assistant To-do list → dispatch directly
+    // (product matching uses the Shopping List Manager catalogue)
+    if (!this.slmAvailable || !this._selectedListId || this._selectedListId.startsWith('todo:')) {
       await this._dispatchShoppingAdd(ingredients.map(ing => ({ ing, selectedId: null, products: [] })));
       return;
     }
@@ -693,12 +695,13 @@ class RmRecipeDetail extends LitElement {
     });
     this._shoppingAdding = true;
     this._shoppingResult = null;
+    const detail = { ingredients, listId: this._selectedListId || null, recipeName: this.recipe.name };
     this.dispatchEvent(new CustomEvent('rm-add-to-shopping', {
-      detail: { ingredients, listId: this._selectedListId || null, recipeName: this.recipe.name },
+      detail,
       bubbles: true,
       composed: true,
     }));
-    await new Promise(r => setTimeout(r, 600));
+    await Promise.all([detail.done, new Promise(r => setTimeout(r, 600))]);
     this._shoppingAdding = false;
     this._shoppingResult = 'success';
     this._shoppingReview = null;
@@ -1145,7 +1148,7 @@ class RmRecipeDetail extends LitElement {
                 <div class="picker-select-row">
                   <button class="picker-sel-btn" @click=${this._selectAllIngredients}>${msg('Select All')}</button>
                   <button class="picker-sel-btn" @click=${this._clearAllIngredients}>${msg('Clear All')}</button>
-                  ${this.slmAvailable && this.shoppingLists.length ? html`
+                  ${this.shoppingLists.length ? html`
                     <select class="list-select" .value=${this._selectedListId}
                       @change=${e => { this._selectedListId = e.target.value; }}>
                       ${this.shoppingLists.map(l => html`
@@ -1409,7 +1412,7 @@ class RmRecipeDetail extends LitElement {
             <div class="picker-select-row">
               <button class="picker-sel-btn" @click=${this._selectAllIngredients}>${msg('Select All')}</button>
               <button class="picker-sel-btn" @click=${this._clearAllIngredients}>${msg('Clear All')}</button>
-              ${this.slmAvailable && this.shoppingLists.length ? html`
+              ${this.shoppingLists.length ? html`
                 <select class="list-select" .value=${this._selectedListId}
                   @change=${e => { this._selectedListId = e.target.value; }}>
                   ${this.shoppingLists.map(l => html`

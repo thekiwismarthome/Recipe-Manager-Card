@@ -4,6 +4,7 @@
 import { LitElement, html, css } from 'lit';
 import { msg, str, updateWhenLocaleChanges } from '@lit/localize';
 import { RecipeManagerAPI } from './services/api.js';
+import { resolveTodoListIds, todoListName } from './services/todo-lists.js';
 import { setActiveLocale, allLocales } from './services/localize.js';
 import { acquire as acquireWakeLock, release as releaseWakeLock, isWakeLockSupported } from './services/wake-lock.js';
 import { paletteFor, normaliseUiStyle } from './styles/ui-styles.js';
@@ -74,6 +75,9 @@ const DEFAULT_SETTINGS = {
   showUnitConversion: false,
   language: 'en',
   unitSystem: 'imperial',
+  // Home Assistant To-do lists offered as shopping destinations.
+  // null = automatic (the built-in Shopping List integration's lists).
+  todoLists: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -1027,9 +1031,32 @@ class RecipeManagerCard extends LitElement {
     await this._loadRecipes(); await this._loadTags();
   }
 
-  async _handleAddToShopping(e) {
-    const { ingredients, listId, recipeName } = e.detail;
-    if (this._slmAvailable && listId) {
+  /**
+   * Every list the user can send ingredients to: Shopping List Manager lists first,
+   * then the Home Assistant To-do lists chosen in Settings (ids prefixed "todo:").
+   */
+  get _shoppingTargets() {
+    const todo = resolveTodoListIds(this.hass, this._settings).map(id => ({
+      id: `todo:${id}`,
+      name: todoListName(this.hass, id),
+      source: 'todo',
+    }));
+    return [...(this._slmAvailable ? this._shoppingLists : []), ...todo];
+  }
+
+  // The adding runs async; the promise is handed back on the event so a sender can
+  // wait for it (the planner adds recipe after recipe, and each needs to see the last).
+  _handleAddToShopping(e) {
+    e.detail.done = this._addToShopping(e.detail);
+  }
+
+  async _addToShopping({ ingredients, listId, recipeName }) {
+    if (listId?.startsWith('todo:')) {
+      try {
+        const res = await this._api.addIngredientsToTodoList(listId.slice(5), ingredients, recipeName);
+        if (res.filter(r => !r.success).length) console.warn('Some ingredients failed to add to the to-do list', res);
+      } catch (err) { console.error('To-do list error:', err); }
+    } else if (this._slmAvailable && listId) {
       try {
         const res = await this._api.addIngredientsToShoppingList(listId, ingredients, recipeName);
         if (res.filter(r => !r.success).length) console.warn('Some ingredients failed to add to SLM');
@@ -1287,7 +1314,9 @@ class RecipeManagerCard extends LitElement {
         .recipes=${this._recipes}
         .fromRecipe=${this._plannerFromRecipe}
         .settings=${s}
+        .shoppingLists=${this._shoppingTargets}
         @rm-open-recipe=${this._handleOpenRecipe}
+        @rm-add-to-shopping=${this._handleAddToShopping}
         @rm-back-to-recipe=${this._handleBackToRecipe}
       ></rm-meal-planner>
     `;
@@ -1352,7 +1381,7 @@ class RecipeManagerCard extends LitElement {
               .api=${this._api}
               .settings=${s}
               .wide=${this._wide}
-              .shoppingLists=${this._shoppingLists}
+              .shoppingLists=${this._shoppingTargets}
               .slmAvailable=${this._slmAvailable}
               .allTags=${this._tags || []}
               .allCourses=${[...new Set(this._recipes.flatMap(r => r.courses || []))].sort()}

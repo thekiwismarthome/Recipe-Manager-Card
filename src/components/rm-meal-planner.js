@@ -13,6 +13,9 @@ class RmMealPlanner extends LitElement {
     recipes: { type: Array },
     settings: { type: Object },
     fromRecipe: { type: Object },    // recipe to return to (set when navigated from recipe detail)
+    shoppingLists: { type: Array },  // [{id, name}] lists ingredients can be sent to
+    _weekListId: { type: String },   // list chosen for "add this week's ingredients"
+    _weekShopping: { type: String }, // '' | 'adding' | 'done'
     _weekStart: { type: String },    // ISO date string YYYY-MM-DD (Monday)
     _selectedDate: { type: String }, // day shown in the Fresh / Compact day view
     _plan: { type: Array },          // MealPlanEntry[]
@@ -30,6 +33,9 @@ class RmMealPlanner extends LitElement {
     this.recipes = [];
     this.settings = {};
     this.fromRecipe = null;
+    this.shoppingLists = [];
+    this._weekListId = '';
+    this._weekShopping = '';
     this._plan = [];
     this._loading = false;
     this._showPicker = false;
@@ -171,6 +177,69 @@ class RmMealPlanner extends LitElement {
     await this._loadPlan();
   }
 
+  /** Scale an ingredient amount from the recipe's servings to the planned servings. */
+  _scaleForEntry(amount, recipe, entry) {
+    const base = parseFloat(recipe?.servings);
+    const planned = parseFloat(entry?.servings);
+    if (!amount || isNaN(parseFloat(amount)) || !(base > 0) || !(planned > 0) || base === planned) return amount;
+    const scaled = parseFloat(amount) * planned / base;
+    return Number.isInteger(scaled) ? String(scaled) : scaled.toFixed(1).replace(/\.0$/, '');
+  }
+
+  /**
+   * Send the ingredients of every meal planned this week to the chosen shopping
+   * list, one recipe at a time so each batch sees what the previous one added
+   * (the receiving end merges an ingredient that is already on the list).
+   */
+  async _handleAddWeekToShopping() {
+    if (!this._plan.length || this._weekShopping === 'adding') return;
+    const lists = this.shoppingLists ?? [];
+    const listId = lists.some(l => l.id === this._weekListId) ? this._weekListId : (lists[0]?.id ?? null);
+    this._weekShopping = 'adding';
+    try {
+      for (const entry of this._plan) {
+        const recipe = this.recipes.find(r => r.id === entry.recipe_id);
+        if (!recipe) continue;
+        const ingredients = (recipe.ingredients || [])
+          .filter(ing => !ing.is_heading && ing.name && !ing.name.startsWith('#'))
+          .map(ing => ({ ...ing, amount: this._scaleForEntry(ing.amount, recipe, entry) }));
+        if (!ingredients.length) continue;
+        const detail = { ingredients, listId, recipeName: recipe.name };
+        this.dispatchEvent(new CustomEvent('rm-add-to-shopping', { detail, bubbles: true, composed: true }));
+        await detail.done;
+      }
+      this._weekShopping = 'done';
+      setTimeout(() => { this._weekShopping = ''; }, 2500);
+    } catch (err) {
+      console.error('Adding the week to the shopping list failed:', err);
+      this._weekShopping = '';
+    }
+  }
+
+  _renderWeekShopping() {
+    if (!this._plan.length) return '';
+    const lists = this.shoppingLists ?? [];
+    const busy = this._weekShopping === 'adding';
+    return html`
+      <div class="week-shop-row">
+        ${lists.length > 1 ? html`
+          <select class="week-list-select" aria-label="${msg('Shopping list')}"
+            @change=${e => { this._weekListId = e.target.value; }}>
+            ${lists.map(l => html`
+              <option value="${l.id}" ?selected=${l.id === this._weekListId}>${l.name}</option>
+            `)}
+          </select>
+        ` : ''}
+        <button class="week-shop-btn" ?disabled=${busy} @click=${this._handleAddWeekToShopping}>
+          <ha-icon icon="${this._weekShopping === 'done' ? 'mdi:check' : 'mdi:cart-plus'}"></ha-icon>
+          ${busy ? msg('Adding…')
+            : this._weekShopping === 'done' ? msg('Added to shopping list')
+            : msg("Add this week's ingredients")}
+        </button>
+      </div>
+    `;
+  }
+
   async _handleClearWeek() {
     await this.api.clearMealPlanWeek(this._weekStart);
     await this._loadPlan();
@@ -294,6 +363,7 @@ class RmMealPlanner extends LitElement {
           `}
 
           <!-- Clear week button -->
+          ${this._renderWeekShopping()}
           ${this._plan.length ? html`
             <div class="clear-row">
               <button class="text-danger-btn" @click=${this._handleClearWeek}>
@@ -341,6 +411,7 @@ class RmMealPlanner extends LitElement {
               </section>
             `)}
           </div>
+          ${this._renderWeekShopping()}
           ${this._plan.length ? html`
             <div class="clear-row">
               <button class="text-danger-btn" @click=${this._handleClearWeek}>
@@ -675,6 +746,40 @@ class RmMealPlanner extends LitElement {
       justify-content: center;
       padding: 8px;
     }
+    .week-shop-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 8px 0;
+    }
+    .week-list-select {
+      font: inherit;
+      font-size: 13px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--rm-border, rgba(127,127,127,0.3));
+      background: var(--rm-bg-surface, transparent);
+      color: var(--rm-text, inherit);
+      max-width: 220px;
+    }
+    .week-shop-btn {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      border: none;
+      cursor: pointer;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: var(--rm-accent, #ff6b35);
+      color: var(--rm-ink, #fff);
+    }
+    .week-shop-btn[disabled] { opacity: 0.6; cursor: default; }
+    .week-shop-btn ha-icon { --mdc-icon-size: 16px; }
     .text-danger-btn {
       background: none;
       border: none;

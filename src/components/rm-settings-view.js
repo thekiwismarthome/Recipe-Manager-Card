@@ -7,6 +7,7 @@ import { msg, str, updateWhenLocaleChanges } from '@lit/localize';
 import { CARD_VERSION } from 'virtual:card-version';
 import { isWakeLockSupported } from '../services/wake-lock.js';
 import { THEMES, themeEntry } from '../styles/ui-styles.js';
+import { allTodoListIds, resolveTodoListIds, todoListName } from '../services/todo-lists.js';
 
 const LANGUAGES = [
   ['en', 'English'],
@@ -333,6 +334,52 @@ class RmSettingsView extends LitElement {
     `;
   }
 
+  // Which Home Assistant To-do lists ingredients can be sent to (shown next to any
+  // Shopping List Manager lists in the "Add to shopping list" picker).
+  _renderTodoLists(s) {
+    const all = allTodoListIds(this.hass);
+    const enabled = resolveTodoListIds(this.hass, s);
+    const toggle = (id, on) => {
+      const next = on ? [...new Set([...enabled, id])] : enabled.filter(x => x !== id);
+      this._update({ todoLists: next });
+    };
+    return html`
+      <!-- ── Home Assistant To-do lists ── -->
+      <div class="section">
+        <div class="section-label">${msg('Home Assistant to-do lists')}</div>
+        ${all.length ? all.map(id => html`
+          <div class="setting-row">
+            ${this._tile('mdi:format-list-checks', 3)}
+            <div class="setting-info">
+              <span class="setting-name">${todoListName(this.hass, id)}</span>
+              <span class="setting-hint">${id}</span>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" .checked=${enabled.includes(id)}
+                @change=${e => toggle(id, e.target.checked)} />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            </label>
+          </div>
+        `) : html`
+          <div class="setting-row">
+            ${this._tile('mdi:format-list-checks', 3)}
+            <div class="setting-info">
+              <span class="setting-name">${msg('No to-do lists found')}</span>
+              <span class="setting-hint">${msg('Add the Shopping List integration in Home Assistant to use its list here')}</span>
+            </div>
+          </div>
+        `}
+        ${all.length ? html`
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-hint">${msg('Lists switched on here appear in "Add to shopping list". Ingredients are added by name, so other integrations that read the list see clean items.')}</span>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }
+
   _renderAdvanced(s) {
     return html`
       <!-- ── Timer Sound ── -->
@@ -378,6 +425,8 @@ class RmSettingsView extends LitElement {
           </button>
         </div>
       </div>
+
+      ${this._renderTodoLists(s)}
 
       <!-- ── Keep Screen On ── -->
       <div class="section">

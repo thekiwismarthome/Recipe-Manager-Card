@@ -209,6 +209,85 @@ export class RecipeManagerAPI {
     return results;
   }
 
+  // -- Home Assistant To-do lists (todo.* entities) --------------------------
+
+  /**
+   * Push ingredients to a native Home Assistant To-do list (e.g. todo.shopping_list).
+   * - The item summary is the clean ingredient name only, so integrations that read
+   *   the list (Basket Brain, voice assistants) see "baking powder", not "½ tsp ...".
+   * - The amount and source recipe go in the item description, when the list
+   *   supports descriptions (the built-in Shopping List does not).
+   * - An item that is already on the list (not completed) is not added again; its
+   *   description gets the recipe line appended instead, when supported.
+   *
+   * entityId: todo entity, e.g. "todo.shopping_list"
+   * ingredients: [{name, amount, unit, product_name?}]
+   * recipeName: name of the source recipe (for the description)
+   */
+  async addIngredientsToTodoList(entityId, ingredients, recipeName = null) {
+    const features = this.hass.states?.[entityId]?.attributes?.supported_features ?? 0;
+    // TodoListEntityFeature.SET_DESCRIPTION_ON_ITEM
+    const canDescribe = (features & 64) !== 0;
+
+    let existing = [];
+    try {
+      existing = await this.getTodoItems(entityId);
+    } catch { /* proceed without dedup if the list can't be read */ }
+
+    const results = [];
+    for (const ing of ingredients) {
+      try {
+        const cleanName = _slmCleanName(ing);
+        const itemName = (ing.product_name ?? cleanName).trim();
+        if (!itemName) continue;
+        const note = canDescribe && recipeName ? _slmBuildNote(recipeName, ing, cleanName) : null;
+        const key = itemName.toLowerCase();
+        const match = existing.find(i => (i.summary ?? '').toLowerCase().trim() === key);
+
+        if (match) {
+          if (note && !(match.description ?? '').includes(note)) {
+            const description = match.description ? `${match.description}\n${note}` : note;
+            await this._callTodo('update_item', entityId, { item: match.uid ?? match.summary, description });
+            match.description = description;
+          }
+          results.push({ success: true, name: itemName, merged: true });
+        } else {
+          const data = { item: itemName };
+          if (note) data.description = note;
+          await this._callTodo('add_item', entityId, data);
+          existing.push({ summary: itemName, description: note });
+          results.push({ success: true, name: itemName });
+        }
+      } catch (err) {
+        results.push({ success: false, name: ing.name, error: err.message });
+      }
+    }
+    return results;
+  }
+
+  /** Return the open (not completed) items of a To-do entity. */
+  async getTodoItems(entityId) {
+    const res = await this.hass.callWS({
+      type: 'call_service',
+      domain: 'todo',
+      service: 'get_items',
+      service_data: { status: ['needs_action'] },
+      target: { entity_id: entityId },
+      return_response: true,
+    });
+    return res?.response?.[entityId]?.items ?? [];
+  }
+
+  async _callTodo(service, entityId, data) {
+    return this.hass.callWS({
+      type: 'call_service',
+      domain: 'todo',
+      service,
+      service_data: data,
+      target: { entity_id: entityId },
+    });
+  }
+
   async updateSlmItem(itemId, data) {
     return this.hass.callWS({ type: 'shopping_list_manager/items/update', item_id: itemId, ...data });
   }
