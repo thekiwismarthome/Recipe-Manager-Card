@@ -2,11 +2,19 @@
  * Shopping list view.
  * When SLM is available, embeds the full shopping-list-manager-card element
  * so it looks and behaves identically to the standalone SLM card.
- * Falls back to a simple local list when SLM is not installed.
+ * Without SLM, shows the Home Assistant To-do list(s) chosen in Settings
+ * (default: the built-in Shopping List), live, with tick / add / remove.
+ * Falls back to a simple local list when there is no To-do list either.
  */
 import { LitElement, html, css } from 'lit';
 import { msg, updateWhenLocaleChanges } from '@lit/localize';
 import { paletteFor, normaliseUiStyle, themeOverrides } from '../styles/ui-styles.js';
+import { resolveTodoListIds, todoListName } from '../services/todo-lists.js';
+
+// TodoListEntityFeature bits
+const TODO_CREATE = 1;
+const TODO_DELETE = 2;
+const TODO_UPDATE = 4;
 
 const SLM_PALETTE_MAP = {
   '--slm-bg-main': '--rm-bg-main', '--slm-bg-surface': '--rm-bg-surface', '--slm-bg-elevated': '--rm-bg-elevated',
@@ -27,6 +35,10 @@ class RmShoppingView extends LitElement {
     api: { type: Object },
     localItems: { type: Array },
     settings: { type: Object },
+    _todoItems: { state: true },
+    _todoEntity: { state: true },
+    _todoError: { state: true },
+    _newItem: { state: true },
   };
 
   constructor() {
@@ -40,11 +52,18 @@ class RmShoppingView extends LitElement {
     this.settings = null;
     this._slmCard = null;
     this._slmRetryTimeout = null;
+    this._todoItems = null;      // null = not loaded yet
+    this._todoEntity = null;     // list picked in the header (when several)
+    this._todoError = null;
+    this._newItem = '';
+    this._todoSubEntity = null;  // entity the live subscription is for
+    this._todoUnsub = null;
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     if (this._slmRetryTimeout) { clearTimeout(this._slmRetryTimeout); this._slmRetryTimeout = null; }
+    this._unsubscribeTodo();
   }
 
   // True when the SLM frontend element is registered OR when the backend API
@@ -54,7 +73,89 @@ class RmShoppingView extends LitElement {
     return this.slmAvailable || !!customElements.get('shopping-list-manager-card');
   }
 
+  // -- Home Assistant To-do mode -------------------------------------------
+
+  get _todoIds() {
+    return resolveTodoListIds(this.hass, this.settings);
+  }
+
+  get _useTodo() {
+    return !this._useSLM && !!this.hass?.connection && this._todoIds.length > 0;
+  }
+
+  /** The list being shown: the one picked in the header, else the first enabled list. */
+  get _activeTodo() {
+    const ids = this._todoIds;
+    return ids.includes(this._todoEntity) ? this._todoEntity : ids[0];
+  }
+
+  _todoFeatures(entityId) {
+    return this.hass?.states?.[entityId]?.attributes?.supported_features ?? 0;
+  }
+
+  async _subscribeTodo(entityId) {
+    this._unsubscribeTodo();
+    this._todoSubEntity = entityId;
+    this._todoItems = null;
+    this._todoError = null;
+    try {
+      const unsub = await this.hass.connection.subscribeMessage(
+        (msg_) => { if (this._todoSubEntity === entityId) this._todoItems = msg_.items || []; },
+        { type: 'todo/item/subscribe', entity_id: entityId },
+      );
+      // List changed or view closed while we were subscribing: drop this one.
+      if (this._todoSubEntity !== entityId) unsub(); else this._todoUnsub = unsub;
+    } catch (err) {
+      if (this._todoSubEntity === entityId) {
+        this._todoError = err?.message || String(err);
+        this._todoItems = [];
+      }
+    }
+  }
+
+  _unsubscribeTodo() {
+    if (this._todoUnsub) {
+      try { this._todoUnsub(); } catch { /* connection already gone */ }
+    }
+    this._todoUnsub = null;
+    this._todoSubEntity = null;
+  }
+
+  async _todoCall(service, data = {}) {
+    try {
+      await this.hass.callService('todo', service, data, { entity_id: this._activeTodo });
+    } catch (err) {
+      this._todoError = err?.message || String(err);
+    }
+  }
+
+  _toggleTodoItem(item) {
+    this._todoCall('update_item', {
+      item: item.uid ?? item.summary,
+      status: item.status === 'completed' ? 'needs_action' : 'completed',
+    });
+  }
+
+  _removeTodoItem(e, item) {
+    e.stopPropagation();
+    this._todoCall('remove_item', { item: item.uid ?? item.summary });
+  }
+
+  _addTodoItem(e) {
+    e?.preventDefault();
+    const name = (this._newItem || '').trim();
+    if (!name) return;
+    this._newItem = '';
+    this._todoCall('add_item', { item: name });
+  }
+
   updated(changedProps) {
+    if (this._useTodo) {
+      const want = this._activeTodo;
+      if (want !== this._todoSubEntity) this._subscribeTodo(want);
+    } else if (this._todoSubEntity) {
+      this._unsubscribeTodo();
+    }
     if (this._useSLM) {
       if (!this._slmCard) {
         this._mountSlmCard();
@@ -185,7 +286,7 @@ class RmShoppingView extends LitElement {
   render() {
     return html`
       <div class="shopping-view">
-        ${this._useSLM ? this._renderSlmMode() : this._renderLocalMode()}
+        ${this._useSLM ? this._renderSlmMode() : this._useTodo ? this._renderTodoMode() : this._renderLocalMode()}
       </div>
     `;
   }
@@ -196,6 +297,91 @@ class RmShoppingView extends LitElement {
     return html`
       <div class="slm-card-wrap">
         <div class="slm-host"></div>
+      </div>
+    `;
+  }
+
+  _renderTodoMode() {
+    const ids = this._todoIds;
+    const entity = this._activeTodo;
+    const feats = this._todoFeatures(entity);
+    const items = this._todoItems;
+    const open = (items || []).filter(i => i.status !== 'completed');
+    const done = (items || []).filter(i => i.status === 'completed');
+
+    return html`
+      <div class="sv-header">
+        ${ids.length > 1 ? html`
+          <select class="sv-select" .value=${entity}
+            @change=${e => { this._todoEntity = e.target.value; }}>
+            ${ids.map(id => html`<option value=${id} ?selected=${id === entity}>${todoListName(this.hass, id)}</option>`)}
+          </select>
+        ` : html`<span class="sv-list-name">${todoListName(this.hass, entity)}</span>`}
+        <div class="sv-actions">
+          ${done.length && (feats & TODO_DELETE) ? html`
+            <button class="sv-btn danger" @click=${() => this._todoCall('remove_completed_items')}>
+              <ha-icon icon="mdi:delete-sweep-outline"></ha-icon>
+              <span>${msg('Clear checked')}</span>
+            </button>
+          ` : ''}
+        </div>
+      </div>
+
+      ${feats & TODO_CREATE ? html`
+        <form class="sv-add" @submit=${this._addTodoItem}>
+          <input class="sv-add-input" type="text" .value=${this._newItem}
+            placeholder=${msg('Add an item')}
+            @input=${e => { this._newItem = e.target.value; }} />
+          <button class="sv-btn" type="submit" ?disabled=${!this._newItem.trim()} title=${msg('Add')}>
+            <ha-icon icon="mdi:plus"></ha-icon>
+          </button>
+        </form>
+      ` : ''}
+
+      ${this._todoError ? html`<div class="sv-error">${this._todoError}</div>` : ''}
+
+      ${items === null ? html`
+        <div class="sv-empty"><ha-circular-progress active></ha-circular-progress></div>
+      ` : items.length === 0 ? html`
+        <div class="sv-empty">
+          <ha-icon icon="mdi:cart-outline"></ha-icon>
+          <p>${msg('Your shopping list is empty.')}</p>
+          <p class="sv-hint">${msg('Add ingredients from any recipe to get started.')}</p>
+        </div>
+      ` : html`
+        <div class="sv-items">
+          ${open.map(item => this._renderTodoRow(item, feats))}
+          ${done.length ? html`
+            <div class="sv-divider-label">${msg('Checked')}</div>
+            ${done.map(item => this._renderTodoRow(item, feats))}
+          ` : ''}
+        </div>
+      `}
+    `;
+  }
+
+  _renderTodoRow(item, feats) {
+    const checked = item.status === 'completed';
+    const canToggle = (feats & TODO_UPDATE) !== 0;
+    // Descriptions written by this card are "amount (recipe)" lines; show the first.
+    const note = (item.description || '').split('\n')[0];
+    return html`
+      <div class="sv-row ${checked ? 'sv-row-checked' : ''}"
+        @click=${canToggle ? () => this._toggleTodoItem(item) : undefined}>
+        <div class="sv-row-mid">
+          <span class="sv-item-name">${item.summary}</span>
+          ${note ? html`<span class="sv-item-unit">${note}</span>` : ''}
+        </div>
+        <div class="sv-row-right">
+          ${feats & TODO_DELETE ? html`
+            <button class="sv-del" title=${msg('Remove')} @click=${e => this._removeTodoItem(e, item)}>
+              <ha-icon icon="mdi:close"></ha-icon>
+            </button>
+          ` : ''}
+          <div class="sv-checkbox ${checked ? 'checked' : ''}">
+            ${checked ? html`<ha-icon icon="mdi:check"></ha-icon>` : ''}
+          </div>
+        </div>
       </div>
     `;
   }
@@ -431,6 +617,32 @@ class RmShoppingView extends LitElement {
     .sv-checkbox.checked { color: #fff; background: #78909c; border-color: #78909c; }
     .sv-checkbox ha-icon { --mdc-icon-size: 14px; }
 
+    /* ── To-do mode ─────────────────────────────────────────────────────── */
+
+    .sv-select {
+      font: inherit; font-weight: 600; font-size: 15px;
+      color: var(--rm-text); background: var(--rm-bg-surface);
+      border: 1px solid var(--rm-border); border-radius: 8px; padding: 4px 8px;
+    }
+    .sv-add { display: flex; gap: 8px; padding: 10px 14px; flex-shrink: 0; }
+    .sv-add-input {
+      flex: 1; min-width: 0; font: inherit; font-size: 14px;
+      color: var(--rm-text); background: var(--rm-bg-surface);
+      border: 1px solid var(--rm-border); border-radius: 8px; padding: 8px 10px;
+    }
+    .sv-add-input:focus { outline: none; border-color: var(--rm-accent); }
+    .sv-btn[disabled] { opacity: 0.4; cursor: default; }
+    .sv-del {
+      background: none; border: none; padding: 4px; cursor: pointer;
+      color: var(--rm-text-muted); display: flex; border-radius: 50%;
+    }
+    .sv-del:hover { color: var(--error-color, #cf6679); background: rgba(207,102,121,0.1); }
+    .sv-del ha-icon { --mdc-icon-size: 16px; }
+    .sv-error {
+      margin: 4px 14px; padding: 8px 10px; border-radius: 8px; font-size: 12px;
+      color: var(--error-color, #cf6679); background: rgba(207,102,121,0.1);
+    }
+
     /* ═══ Fresh + Compact ═══ */
     :host([ui-style="fresh"]) .slm-card-wrap,
     :host([ui-style="compact"]) .slm-card-wrap { padding: 0; }
@@ -438,6 +650,10 @@ class RmShoppingView extends LitElement {
     :host([ui-style="compact"]) .sv-header { border-bottom: none; padding: 20px 20px 8px; }
     :host([ui-style="fresh"]) .sv-list-name,
     :host([ui-style="compact"]) .sv-list-name { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; color: var(--rm-text); }
+    :host([ui-style="fresh"]) .sv-add,
+    :host([ui-style="compact"]) .sv-add { padding: 8px 20px; }
+    :host([ui-style="fresh"]) .sv-add-input,
+    :host([ui-style="compact"]) .sv-add-input { border-radius: 999px; padding: 10px 16px; }
     :host([ui-style="fresh"]) .sv-btn,
     :host([ui-style="compact"]) .sv-btn { min-height: 44px; border-radius: 999px; }
     :host([ui-style="compact"]) .sv-btn { border-radius: 12px; }

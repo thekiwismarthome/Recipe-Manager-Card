@@ -5,6 +5,7 @@ import { LitElement, html, css } from 'lit';
 import { msg, str, updateWhenLocaleChanges } from '@lit/localize';
 import { unsafeHTML } from 'lit/directives/unsafe-html.js';
 import { acquire as acquireWakeLock, release as releaseWakeLock, isWakeLockSupported, onChange as onWakeLockChange } from '../services/wake-lock.js';
+import { parseQuantity, formatQuantity } from '../services/quantity.js';
 
 const WAKE_LOCK_REASON = 'recipe-detail';
 
@@ -101,7 +102,7 @@ const IMPERIAL_TO_METRIC = {
 
 function convertToMetric(amount, unit) {
   if (!amount || !unit) return null;
-  const num = parseFloat(amount);
+  const num = parseQuantity(amount);
   if (isNaN(num)) return null;
   const key = unit.toLowerCase().trim();
   const conv = IMPERIAL_TO_METRIC[key];
@@ -271,7 +272,8 @@ class RmRecipeDetail extends LitElement {
     if (changedProps.has('recipe') && !this.recipe) {
       this._releaseWakeLock();
     }
-    if (changedProps.has('shoppingLists') && this.shoppingLists.length && !this._selectedListId) {
+    if (changedProps.has('shoppingLists') && this.shoppingLists.length
+        && !this.shoppingLists.some(l => l.id === this._selectedListId)) {
       this._selectedListId = this.shoppingLists[0]?.id ?? '';
     }
   }
@@ -285,9 +287,12 @@ class RmRecipeDetail extends LitElement {
   }
 
   _scaleAmount(amount) {
-    if (!amount || isNaN(parseFloat(amount))) return amount;
-    const scaled = parseFloat(amount) * this._servingMult;
-    return Number.isInteger(scaled) ? String(scaled) : scaled.toFixed(1).replace(/\.0$/, '');
+    if (!amount) return amount;
+    const mult = this._servingMult || 1;
+    const q = parseQuantity(amount);
+    // Unscaled, or not a plain number (e.g. "4-5"): show exactly what was entered.
+    if (mult === 1 || isNaN(q)) return amount;
+    return formatQuantity(q * mult);
   }
 
   // -- Actions ------------------------------------------------------------------
@@ -649,8 +654,9 @@ class RmRecipeDetail extends LitElement {
       .filter((_, i) => checked.has(i) && !this.recipe.ingredients[i]?.is_heading && !this.recipe.ingredients[i]?.name?.startsWith('#'))
       .map(ing => ({ ...ing, amount: this._scaleAmount(ing.amount) }));
 
-    // No SLM or no list selected → dispatch directly (no product matching)
-    if (!this.slmAvailable || !this._selectedListId) {
+    // No SLM, no list selected, or a Home Assistant To-do list → dispatch directly
+    // (product matching uses the Shopping List Manager catalogue)
+    if (!this.slmAvailable || !this._selectedListId || this._selectedListId.startsWith('todo:')) {
       await this._dispatchShoppingAdd(ingredients.map(ing => ({ ing, selectedId: null, products: [] })));
       return;
     }
@@ -693,12 +699,13 @@ class RmRecipeDetail extends LitElement {
     });
     this._shoppingAdding = true;
     this._shoppingResult = null;
+    const detail = { ingredients, listId: this._selectedListId || null, recipeName: this.recipe.name };
     this.dispatchEvent(new CustomEvent('rm-add-to-shopping', {
-      detail: { ingredients, listId: this._selectedListId || null, recipeName: this.recipe.name },
+      detail,
       bubbles: true,
       composed: true,
     }));
-    await new Promise(r => setTimeout(r, 600));
+    await Promise.all([detail.done, new Promise(r => setTimeout(r, 600))]);
     this._shoppingAdding = false;
     this._shoppingResult = 'success';
     this._shoppingReview = null;
@@ -1136,6 +1143,7 @@ class RmRecipeDetail extends LitElement {
                 </button>
               `}
             </div>
+            ${this._renderMetricToggle(r)}
 
             <!-- shopping picker / review (shown inline when picking) -->
             ${picking ? (this._shoppingReview ? html`
@@ -1145,7 +1153,7 @@ class RmRecipeDetail extends LitElement {
                 <div class="picker-select-row">
                   <button class="picker-sel-btn" @click=${this._selectAllIngredients}>${msg('Select All')}</button>
                   <button class="picker-sel-btn" @click=${this._clearAllIngredients}>${msg('Clear All')}</button>
-                  ${this.slmAvailable && this.shoppingLists.length ? html`
+                  ${this.shoppingLists.length ? html`
                     <select class="list-select" .value=${this._selectedListId}
                       @change=${e => { this._selectedListId = e.target.value; }}>
                       ${this.shoppingLists.map(l => html`
@@ -1331,7 +1339,8 @@ class RmRecipeDetail extends LitElement {
 
   _getDisplayAmount(ing) {
     if (this._metricMode) {
-      const conv = convertToMetric(this._scaleAmount(ing.amount), ing.unit);
+      const q = parseQuantity(ing.amount);
+      const conv = isNaN(q) ? null : convertToMetric(q * (this._servingMult || 1), ing.unit);
       if (conv) return conv;
     }
     return { amount: this._scaleAmount(ing.amount) || '', unit: ing.unit || '' };
@@ -1353,24 +1362,30 @@ class RmRecipeDetail extends LitElement {
     return groups.length ? groups : [{ header: null, items: ingredients || [] }];
   }
 
+  // Imperial <-> metric button; used by both the tabbed and the wide layout.
+  _renderMetricToggle(r) {
+    const hasImperial = (r.ingredients || []).some(ing =>
+      ing.unit && IMPERIAL_TO_METRIC[ing.unit.toLowerCase().trim()]
+    );
+    if (!this.settings?.showUnitConversion || !hasImperial) return '';
+    return html`
+      <div class="metric-toggle-row">
+        <button class="metric-btn ${this._metricMode ? 'active' : ''}"
+          @click=${() => { this._metricMode = !this._metricMode; }}>
+          <ha-icon icon="mdi:swap-horizontal"></ha-icon>
+          ${this._metricMode ? msg('Showing metric') : msg('Convert to metric')}
+        </button>
+      </div>
+    `;
+  }
+
   _renderIngredients(r) {
     const picking = this._showShoppingPicker;
     const checkedSet = this._checkedIngredients;
     const checkedCount = checkedSet?.size ?? 0;
-    const hasImperial = (r.ingredients || []).some(ing =>
-      ing.unit && IMPERIAL_TO_METRIC[ing.unit.toLowerCase().trim()]
-    );
 
     return html`
-      ${this.settings?.showUnitConversion && hasImperial ? html`
-        <div class="metric-toggle-row">
-          <button class="metric-btn ${this._metricMode ? 'active' : ''}"
-            @click=${() => { this._metricMode = !this._metricMode; }}>
-            <ha-icon icon="mdi:swap-horizontal"></ha-icon>
-            ${this._metricMode ? msg('Showing metric') : msg('Convert to metric')}
-          </button>
-        </div>
-      ` : ''}
+      ${this._renderMetricToggle(r)}
 
       ${r.ingredients?.length ? html`
         <ul class="ingredient-list">
@@ -1409,7 +1424,7 @@ class RmRecipeDetail extends LitElement {
             <div class="picker-select-row">
               <button class="picker-sel-btn" @click=${this._selectAllIngredients}>${msg('Select All')}</button>
               <button class="picker-sel-btn" @click=${this._clearAllIngredients}>${msg('Clear All')}</button>
-              ${this.slmAvailable && this.shoppingLists.length ? html`
+              ${this.shoppingLists.length ? html`
                 <select class="list-select" .value=${this._selectedListId}
                   @change=${e => { this._selectedListId = e.target.value; }}>
                   ${this.shoppingLists.map(l => html`
